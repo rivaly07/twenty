@@ -1,0 +1,596 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="description" content="TWENTY — dodge the falling blocks and survive 20 seconds. One file, no dependencies.">
+<title>TWENTY — survive 20 seconds</title>
+<style>
+  html,body{margin:0;height:100%;background:#05060A;overflow:hidden;
+    -webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent;
+    touch-action:none;overscroll-behavior:none}
+  canvas{display:block;width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="TWENTY: dodge falling blocks for twenty seconds"></canvas>
+<script>
+(function(){
+"use strict";
+
+/* ---------- stage ---------- */
+var cv = document.getElementById("c");
+var cx = cv.getContext("2d");
+var VH = 720, VW = 1280, K = 1, OX = 0, DPR = 1;
+var GROUND = 616;                // floor line, world y
+var PW = 56, PH = 36;            // player body
+var PLAYER_Y = GROUND - 26;      // player centre
+var HIT_W = 30, HIT_H = 24;      // forgiving hitbox
+var GOAL = 20;
+var AUTO = /[?&]auto=1\b/.test(location.search);
+var STEPMODE = /[?&]step=1\b/.test(location.search);   // frame-exact capture: rAF parked
+
+var C = {
+  bg:"#06070B", ink:"#F4F2EC", mut:"#7B8090", dim:"#1B1E26",
+  acc:"#C8FF4A", accDim:"#7FA62F", block:"#EDEAE3"
+};
+
+function resize(){
+  var cw = window.innerWidth, ch = window.innerHeight;
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  cv.width = Math.round(cw * DPR); cv.height = Math.round(ch * DPR);
+  cv.style.width = cw + "px"; cv.style.height = ch + "px";
+  K = ch / VH;
+  VW = Math.max(560, Math.min(2600, cw / K));
+  OX = (cw - VW * K) / 2;
+}
+window.addEventListener("resize", resize, {passive:true});
+resize();
+
+/* ---------- helpers ---------- */
+function clamp(v,a,b){ return v < a ? a : v > b ? b : v; }
+function lerp(a,b,t){ return a + (b-a)*t; }
+function rng(seed){ var s = seed >>> 0; return function(){
+  s = (s + 0x6D2B79F5) >>> 0;
+  var t = s;
+  t = Math.imul(t ^ (t >>> 15), t | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}; }
+var SEEDP = /[?&]seed=(\d+)/.exec(location.search);
+var R = rng(AUTO ? (SEEDP ? +SEEDP[1] : 2026120206) : (Date.now() & 0xffffffff));
+function rnd(a,b){ return a + (b-a)*R(); }
+function pick(a){ return a[(R()*a.length)|0]; }
+
+function rr(x,y,w,h,r){
+  r = Math.min(r, w/2, h/2);
+  cx.beginPath();
+  cx.moveTo(x+r,y);
+  cx.arcTo(x+w,y,x+w,y+h,r);
+  cx.arcTo(x+w,y+h,x,y+h,r);
+  cx.arcTo(x,y+h,x,y,r);
+  cx.arcTo(x,y,x+w,y,r);
+  cx.closePath();
+}
+function txt(s,x,y,size,col,align,weight,alpha,spacing){
+  cx.save();
+  cx.globalAlpha = alpha == null ? 1 : alpha;
+  cx.font = (weight||700) + " " + size + "px ui-monospace,SFMono-Regular,Menlo,Consolas,Monaco,monospace";
+  cx.fillStyle = col; cx.textAlign = align || "left"; cx.textBaseline = "alphabetic";
+  if(spacing){ // manual letter spacing
+    var chars = String(s).split(""), wid = 0, total = 0, i;
+    for(i=0;i<chars.length;i++) total += cx.measureText(chars[i]).width + spacing;
+    total -= spacing;
+    var px = align === "center" ? x - total/2 : align === "right" ? x - total : x;
+    cx.textAlign = "left";
+    for(i=0;i<chars.length;i++){
+      cx.fillText(chars[i], px, y);
+      px += cx.measureText(chars[i]).width + spacing;
+    }
+  } else {
+    cx.fillText(s, x, y);
+  }
+  cx.restore();
+}
+
+/* ---------- state ---------- */
+var S = {
+  mode:"ready",        // ready | run | win | dead
+  t:0, spawnIn:0.55, blocks:[], parts:[], floats:[],
+  px:VW/2, pvx:0, aim:VW/2,
+  dodges:0, close:0, best:0,
+  shake:0, punch:0, flash:0, endT:0, restartIn:0,
+  winPop:0, deadT:0, keyL:false, keyR:false, drag:false
+};
+try { S.best = parseInt(localStorage.getItem("twenty.best") || "0", 10) || 0; } catch(e){ S.best = 0; }
+
+function reset(){
+  S.t = 0; S.spawnIn = 0.55; S.blocks.length = 0; S.parts.length = 0; S.floats.length = 0;
+  S.px = VW/2; S.pvx = 0; S.aim = VW/2; S.dodges = 0; S.close = 0;
+  S.shake = 0; S.punch = 0; S.flash = 0; S.winPop = 0; S.deadT = 0; S.restartIn = 0;
+  S.mode = "run";
+}
+
+/* ---------- blocks ---------- */
+/* a wave is a row of blocks that reaches the floor together and leaves one
+   gap you can stand in. the gap narrows and the waves come faster as the
+   clock runs down. */
+var lastGap = 640;
+
+function fillRun(a, b, vy, h, list){
+  if(b - a < 26) return;
+  var x = a, guard = 0;
+  while(b - x > 26 && guard++ < 6){
+    var maxW = b - x;
+    var w = maxW <= 210 ? maxW : Math.round(rnd(130, Math.min(maxW - 14, 360)));
+    list.push({ x:x, cx:x + w/2, w:w, h:h, y:-h - 34, vy:vy, vx:0, dodged:false });
+    x += w + (maxW - w > 60 ? 14 : 0);          // seam so the wall reads as blocks
+  }
+}
+
+function spawnWave(){
+  var p = clamp(S.t / GOAL, 0, 1);
+  var vy = 340 + 330 * p;
+  var gw = Math.max(150, Math.round(rnd(214, 272) - 66 * p));
+  var lo = 44, hi = Math.max(lo, VW - gw - 44);
+  var gx = clamp(lastGap - gw/2 + rnd(-340, 340), lo, hi), t, reach;
+  // the gap must be reachable on foot from where the runner stands right now
+  var tt = clamp((PLAYER_Y + 70) / vy, 0.25, 2.2);
+  reach = 500 * tt;
+  for(t = 0; t < 10; t++){
+    if(Math.abs(gx + gw/2 - S.px) <= reach) break;
+    gx = clamp(S.px - gw/2 + rnd(-reach, reach), lo, hi);
+  }
+  lastGap = gx + gw/2;
+
+  var h = Math.round(rnd(26, 42));
+  var list = [];
+  fillRun(0, gx, vy, h, list);
+  fillRun(gx + gw, VW, vy, h, list);
+
+  // stagger the left and right sides a touch so seams never line up into a wall
+  var i;
+  for(i=0;i<list.length;i++){
+    list[i].y -= R() * 26;
+    list[i].h = Math.round(rnd(26, 44));
+  }
+  for(i=0;i<list.length;i++) S.blocks.push(list[i]);
+  return vy;
+}
+
+function spawnSingle(){
+  // an occasional lone bar inside the wide part of the field, for texture
+  var w = Math.round(rnd(70, 130));
+  var x = rnd(30, VW - w - 30);
+  S.blocks.push({ x:x, cx:x + w/2, w:w, h:Math.round(rnd(22, 34)),
+    y:-60, vy:300 + 260 * clamp(S.t/GOAL,0,1), vx:0, dodged:false });
+}
+
+/* ---------- fx ---------- */
+function burst(x, y, n, spread, up, col){
+  for(var i=0;i<n;i++){
+    var a = rnd(-Math.PI, 0), sp = rnd(40, spread);
+    S.parts.push({ x:x, y:y, vx:Math.cos(a)*sp, vy:Math.sin(a)*sp - up,
+      life:rnd(0.25,0.65), max:0.65, r:rnd(1.5,4), col:col||C.acc });
+  }
+}
+function floatTxt(x,y,s,col){ S.floats.push({x:x,y:y,s:s,col:col||C.acc,life:0.7,max:0.7}); }
+
+/* ---------- input ---------- */
+function anyStart(){
+  if(S.mode === "ready"){ reset(); }
+  else if((S.mode === "win" || S.mode === "dead") && S.restartIn <= 0){ reset(); }
+}
+addEventListener("keydown", function(e){
+  var k = e.key;
+  if(k === "ArrowLeft" || k === "a" || k === "A"){ S.keyL = true; e.preventDefault(); }
+  if(k === "ArrowRight" || k === "d" || k === "D"){ S.keyR = true; e.preventDefault(); }
+  if(k === " " || k === "Enter" || k === "r" || k === "R"){ anyStart(); e.preventDefault(); }
+}, {passive:false});
+addEventListener("keyup", function(e){
+  var k = e.key;
+  if(k === "ArrowLeft" || k === "a" || k === "A") S.keyL = false;
+  if(k === "ArrowRight" || k === "d" || k === "D") S.keyR = false;
+});
+function pointerX(e){ return (e.clientX - OX) / K; }
+cv.addEventListener("pointerdown", function(e){
+  cv.setPointerCapture && cv.setPointerCapture(e.pointerId);
+  S.drag = true; S.aim = pointerX(e); anyStart();
+  e.preventDefault();
+}, {passive:false});
+cv.addEventListener("pointermove", function(e){
+  if(!S.drag) return;
+  S.aim = pointerX(e);
+  if(S.mode === "ready") anyStart();
+}, {passive:true});
+cv.addEventListener("pointerup", function(){ S.drag = false; }, {passive:true});
+cv.addEventListener("pointercancel", function(){ S.drag = false; }, {passive:true});
+addEventListener("contextmenu", function(e){ e.preventDefault(); });
+
+/* ---------- bot ---------- */
+/* rule controller, deliberately simple so it never saws back and forth:
+   while a wall is at the runner's plane it holds still unless it is standing
+   under a block, otherwise it walks to the gap of the next wall. */
+var botAim = VW/2, botTick = 0;
+function mergeFree(list, pad){
+  var iv = [[-9999, 0], [VW, 9999]], i, b, tArr, cxx;
+  for(i=0;i<list.length;i++){
+    b = list[i].b || list[i];
+    tArr = (PLAYER_Y - (b.y + b.h)) / b.vy;
+    cxx = b.cx + b.vx * Math.max(0, tArr);
+    iv.push([cxx - b.w/2 - pad, cxx + b.w/2 + pad]);
+  }
+  iv.sort(function(a,b){ return a[0]-b[0]; });
+  var cur = iv[0][0], gaps = [];
+  for(i=0;i<iv.length;i++){
+    if(iv[i][0] > cur) gaps.push([cur, iv[i][0]]);
+    cur = Math.max(cur, iv[i][1]);
+  }
+  gaps.push([cur, VW + 200]);
+  return gaps;
+}
+function nearestGap(gaps, x, need){
+  var best = x, bestD = 1e9, i, a, z, c, d;
+  for(i=0;i<gaps.length;i++){
+    a = gaps[i][0]; z = gaps[i][1];
+    if(z - a < need) continue;
+    c = clamp(x, a + need/2, z - need/2);
+    d = Math.abs(c - x);
+    if(d < bestD){ bestD = d; best = c; }
+  }
+  return best;
+}
+function botThink(dt){
+  botTick -= dt;
+  if(botTick > 0) return;
+  botTick = 0.04;
+
+  var padNear = HIT_W/2 + 9, padAim = HIT_W/2 + 26;
+  var near = [], next = [], i, b, tArr;
+  for(i=0;i<S.blocks.length;i++){
+    b = S.blocks[i];
+    tArr = (PLAYER_Y - (b.y + b.h)) / b.vy;
+    if(tArr > -0.34 && tArr < 0.34) near.push(b);
+    else if(tArr >= 0.34 && tArr < 1.55) next.push(b);
+  }
+
+  if(near.length){
+    // a wall is at the plane right now: step aside only if we are underneath one
+    var gaps = mergeFree(near, padNear);
+    var free = nearestGap(gaps, S.px, HIT_W + 16);
+    botAim = Math.abs(free - S.px) < 2 ? S.px : free;
+    return;
+  }
+  if(next.length){
+    var g2 = mergeFree(next, padAim);
+    botAim = nearestGap(g2, S.px, PW + 26);
+    return;
+  }
+  botAim = S.px;
+}
+
+/* ---------- update ---------- */
+function update(dt){
+  if(S.mode === "run" || S.mode === "ready") S.t += S.mode === "run" ? dt : 0;
+
+  // ----- player -----
+  var dir = 0;
+  if(S.mode === "run"){
+    if(AUTO){
+      botThink(dt);
+      var step = botAim - S.px;
+      var maxv = 840;
+      var want = clamp(step * 8.5, -maxv, maxv);
+      S.pvx = lerp(S.pvx, want, 1 - Math.exp(-24*dt));
+      S.px += S.pvx * dt;
+    } else {
+      if(S.keyL) dir -= 1;
+      if(S.keyR) dir += 1;
+      if(dir !== 0){ S.pvx = lerp(S.pvx, dir * 860, 1 - Math.exp(-22*dt)); }
+      else if(S.drag){ S.pvx = lerp(S.pvx, 0, 1 - Math.exp(-14*dt)); }
+      else { S.pvx *= Math.exp(-13*dt); }
+      S.px += S.pvx * dt;
+      if(S.drag){
+        var d = S.aim - S.px;
+        S.px += d * (1 - Math.exp(-15*dt));
+        S.pvx = clamp(d * 6, -900, 900);
+      }
+    }
+    S.px = clamp(S.px, PW/2 + 6, VW - PW/2 - 6);
+  }
+
+  // ----- spawner -----
+  if(S.mode === "run" || S.mode === "ready"){
+    S.spawnIn -= dt;
+    var p = clamp(S.t / GOAL, 0, 1);
+    if(S.spawnIn <= 0){
+      if(S.mode === "run"){
+        // one wall in the air at a time: the next one leaves the ceiling exactly
+        // as the last one arrives, so every gap is reachable on foot
+        var wv = spawnWave();
+        S.spawnIn = clamp((640 / wv) * rnd(0.99, 1.12), 0.60, 2.6);
+      } else if(R() < 0.4) spawnWave();
+    }
+  }
+
+  // ----- blocks -----
+  var i, b;
+  for(i = S.blocks.length - 1; i >= 0; i--){
+    b = S.blocks[i];
+    b.y += b.vy * dt;
+    b.x += b.vx * dt;
+    if(b.x < 6 && b.vx < 0){ b.x = 6; b.vx = -b.vx; }
+    if(b.x + b.w > VW - 6 && b.vx > 0){ b.x = VW - 6 - b.w; b.vx = -b.vx; }
+    b.cx = b.x + b.w/2;
+
+    if(S.mode === "run" && !b.dodged && b.y > PLAYER_Y + 14){
+      b.dodged = true;
+      var edge = Math.abs(b.cx - S.px) - b.w/2;   // >0 = clear by this many px
+      if(edge < 110){
+        S.dodges++;
+        floatTxt(S.px + rnd(-8,8), PLAYER_Y - 46, "+1", C.acc);
+        burst(S.px + (b.cx > S.px ? 16 : -16), PLAYER_Y + 4, 3, 120, 40, C.acc);
+        if(edge > 34){
+          S.close++; S.shake = Math.max(S.shake, 5); S.punch = Math.max(S.punch, 0.010);
+        }
+        S.shake = Math.max(S.shake, 2.5);
+      }
+    }
+    if(b.y > VH + 80) S.blocks.splice(i,1);
+  }
+
+  // ----- collision -----
+  if(S.mode === "run"){
+    for(i=0;i<S.blocks.length;i++){
+      b = S.blocks[i];
+      if(b.y > PLAYER_Y + 40 || b.y + b.h < PLAYER_Y - 40) continue;
+      if(Math.abs(b.cx - S.px) < (b.w + HIT_W)/2 && Math.abs((b.y + b.h/2) - PLAYER_Y) < (b.h + HIT_H)/2){
+        die(); break;
+      }
+    }
+  }
+
+  if(S.mode === "run" && S.t >= GOAL) win();
+
+  // ----- fx -----
+  for(i = S.parts.length - 1; i >= 0; i--){
+    var q = S.parts[i];
+    q.x += q.vx * dt; q.y += q.vy * dt;
+    q.vy += 620 * dt; q.vx *= (1 - 1.6*dt);
+    q.life -= dt;
+    if(q.life <= 0) S.parts.splice(i,1);
+  }
+  for(i = S.floats.length - 1; i >= 0; i--){
+    var f = S.floats[i];
+    f.y -= 42 * dt; f.life -= dt;
+    if(f.life <= 0) S.floats.splice(i,1);
+  }
+  S.shake *= Math.exp(-9 * dt);
+  S.punch *= Math.exp(-7 * dt);
+  S.flash *= Math.exp(-6.5 * dt);
+  if(S.mode === "win"){ S.winPop = Math.min(1, S.winPop + dt * 3.4); S.endT += dt; }
+  if(S.mode === "dead"){ S.deadT += dt; }
+  if(S.mode === "win" || S.mode === "dead"){
+    S.restartIn -= dt;
+    if(AUTO && S.endT > 6.0 && S.mode === "win") reset();   // attract mode loops; capture holds
+  }
+}
+
+function die(){
+  S.mode = "dead"; S.deadT = 0; S.endT = 0; S.restartIn = 0.45;
+  S.shake = 16; S.flash = 0.9; S.punch = 0.03;
+  burst(S.px, PLAYER_Y, 26, 520, 180, C.acc);
+  burst(S.px, PLAYER_Y, 10, 260, 90, C.ink);
+  S.best = Math.max(S.best, Math.floor(S.t) + S.dodges);
+  try { localStorage.setItem("twenty.best", String(S.best)); } catch(e){}
+}
+function win(){
+  S.mode = "win"; S.t = GOAL; S.endT = 0; S.restartIn = 0.9; S.winPop = 0;
+  S.flash = 0.55;
+  S.best = Math.max(S.best, GOAL + S.dodges);
+  try { localStorage.setItem("twenty.best", String(S.best)); } catch(e){}
+  for(var i=0;i<34;i++){
+    S.parts.push({ x:rnd(80, VW-80), y:rnd(80, 300), vx:rnd(-70,70), vy:rnd(40,180),
+      life:rnd(0.8,1.6), max:1.6, r:rnd(1.5,4), col:C.acc });
+  }
+  for(var j=0;j<10;j++) S.floats.push({ x:rnd(60,VW-60), y:rnd(120,420), s:pick(["+","+","+"]), col:C.acc, life:1.2, max:1.2 });
+}
+
+/* ---------- draw ---------- */
+function drawBg(){
+  var g = cx.createRadialGradient(VW*0.5, 190, 60, VW*0.5, 300, Math.max(VW, VH)*0.95);
+  g.addColorStop(0, "#101219"); g.addColorStop(0.55, "#080910"); g.addColorStop(1, "#04050A");
+  cx.fillStyle = g; cx.fillRect(0, 0, VW, VH);
+
+  // dot grid
+  cx.fillStyle = "rgba(255,255,255,0.045)";
+  var step = 40, x, y;
+  for(x = 20; x < VW; x += step){
+    for(y = 20; y < GROUND; y += step){ cx.fillRect(x, y, 1.5, 1.5); }
+  }
+  // vignette
+  var v = cx.createRadialGradient(VW/2, VH*0.45, VH*0.25, VW/2, VH*0.45, Math.max(VW,VH)*0.78);
+  v.addColorStop(0, "rgba(0,0,0,0)"); v.addColorStop(1, "rgba(0,0,0,0.62)");
+  cx.fillStyle = v; cx.fillRect(0, 0, VW, VH);
+
+  // floor
+  var f = cx.createLinearGradient(0, GROUND - 6, 0, VH);
+  f.addColorStop(0, "rgba(200,255,74,0.10)"); f.addColorStop(1, "rgba(200,255,74,0)");
+  cx.fillStyle = f; cx.fillRect(0, GROUND - 6, VW, VH - GROUND + 6);
+  cx.fillStyle = "rgba(200,255,74,0.55)"; cx.fillRect(0, GROUND, VW, 1.5);
+  cx.fillStyle = "rgba(255,255,255,0.05)"; cx.fillRect(0, GROUND + 3, VW, 1);
+}
+
+function drawBlock(b){
+  var y = b.y;
+  // motion smear
+  var sm = clamp(b.vy / 700, 0, 1);
+  cx.fillStyle = "rgba(237,234,227," + (0.08 + sm*0.10) + ")";
+  cx.fillRect(b.x + 4, y - 26 - sm*34, b.w - 8, 26 + sm*34);
+  // body
+  cx.fillStyle = C.block;
+  rr(b.x, y, b.w, b.h, 5); cx.fill();
+  // inner shading gives thickness
+  cx.fillStyle = "rgba(0,0,0,0.16)";
+  cx.fillRect(b.x + 5, y + b.h - 8, b.w - 10, 4);
+  // leading edge
+  cx.fillStyle = "rgba(255,255,255,0.9)";
+  cx.fillRect(b.x + 5, y + 1, b.w - 10, 2);
+}
+
+function drawPlayer(){
+  var x = S.px, y = PLAYER_Y;
+  // trail ghosts
+  for(var i=1;i<=7;i++){
+    var tx = x - S.pvx * 0.016 * i;
+    var a = 0.16 * (1 - i/8);
+    cx.fillStyle = "rgba(200,255,74," + a + ")";
+    rr(tx - PW/2 + 4, y - PH/2 + 3, PW - 8, PH - 6, 9); cx.fill();
+  }
+  // underglow on the floor
+  var g = cx.createRadialGradient(x, GROUND, 2, x, GROUND, 62);
+  g.addColorStop(0, "rgba(200,255,74,0.35)"); g.addColorStop(1, "rgba(200,255,74,0)");
+  cx.fillStyle = g; cx.fillRect(x - 70, GROUND - 26, 140, 40);
+
+  // body
+  cx.fillStyle = C.acc;
+  rr(x - PW/2, y - PH/2, PW, PH, 9); cx.fill();
+  // cockpit slot
+  cx.fillStyle = "#0A0C10";
+  rr(x - PW/2 + 9, y - PH/2 + 8, PW - 18, PH - 16, 6); cx.fill();
+  // core light
+  cx.fillStyle = C.acc;
+  rr(x - 8, y - 5, 16, 10, 5); cx.fill();
+  // lamps
+  cx.fillStyle = "rgba(255,255,255,0.92)";
+  cx.fillRect(x - PW/2 + 5, y - 3, 3, 6);
+  cx.fillRect(x + PW/2 - 8, y - 3, 3, 6);
+}
+
+function drawHud(){
+  var rem = clamp(GOAL - S.t, 0, GOAL);
+  var p = rem / GOAL;
+  var bw = 420, bh = 9, bx = VW/2 - bw/2, by = 56;
+  var near = rem < 3.2;
+  var pulse = near ? 0.55 + 0.45*Math.sin(performance.now()/90) : 1;
+
+  cx.fillStyle = "rgba(255,255,255,0.10)";
+  rr(bx, by, bw, bh, bh/2); cx.fill();
+  cx.fillStyle = near ? C.acc : "rgba(244,242,236,0.86)";
+  cx.save(); cx.globalAlpha = pulse;
+  rr(bx, by, Math.max(bh, bw * p), bh, bh/2); cx.fill();
+  cx.restore();
+
+  txt("TIME LEFT", VW/2, by - 16, 12, C.mut, "center", 700, 1, 2.2);
+  txt(rem.toFixed(1) + "s", VW/2, by + 44, 26, near ? C.acc : C.ink, "center", 700, 0.95, 0.5);
+
+  // score
+  var score = Math.floor(S.t) + S.dodges;
+  txt("SCORE", VW - 56, 62, 12, C.mut, "right", 700, 1, 2.4);
+  txt(String(score), VW - 56, 128, 60, C.ink, "right", 700, 1, -1);
+  txt("DODGES " + S.dodges, VW - 56, 156, 13, C.mut, "right", 700, 1, 1.6);
+}
+
+function drawReady(){
+  var a = 1;
+  cx.fillStyle = "rgba(6,7,11,0.55)"; cx.fillRect(0,0,VW,VH);
+  txt("ONE PROMPT · ONE FILE · NO ENGINE", VW/2, 250, 13, C.mut, "center", 700, 0.95, 3);
+  txt("TWENTY", VW/2, 372, 118, C.ink, "center", 700, 1, -3);
+  txt("dodge the falling blocks · survive 20 seconds", VW/2, 424, 19, C.acc, "center", 700, 0.95, 0.4);
+  var b = 0.55 + 0.45*Math.sin(performance.now()/420);
+  txt(AUTO ? "auto-pilot" : "press any key · tap to start", VW/2, 512, 15, C.ink, "center", 700, b, 1.2);
+  txt("← →  /  A D  /  drag", VW/2, 546, 13, C.mut, "center", 700, 0.75, 1.6);
+  if(S.best > 0) txt("best " + S.best, VW/2, 590, 13, C.mut, "center", 700, 0.7, 1.4);
+}
+
+function drawWin(){
+  var p = S.winPop;
+  var e = 1 - Math.pow(1 - p, 3);
+  cx.fillStyle = "rgba(6,7,11," + (0.55 * e) + ")"; cx.fillRect(0,0,VW,VH);
+  var sc = 1 + (1 - e) * 0.06;
+  cx.save();
+  cx.translate(VW/2, 300); cx.scale(sc, sc); cx.translate(-VW/2, -300);
+  txt("SURVIVED", VW/2, 300, 44, C.acc, "center", 700, e, 8);
+  cx.restore();
+  txt(String(GOAL + S.dodges), VW/2, 452, 150, C.ink, "center", 700, e, -6);
+  txt("20.0s  +  " + S.dodges + " dodges", VW/2, 496, 17, C.mut, "center", 700, e, 1.2);
+  txt(S.close > 0 ? S.close + " close calls" : "no close calls", VW/2, 526, 13, C.accDim, "center", 700, e*0.9, 1.6);
+  var b = 0.55 + 0.45*Math.sin(performance.now()/380);
+  txt("press any key · play again", VW/2, 588, 14, C.ink, "center", 700, e*b, 1.4);
+}
+
+function drawDead(){
+  var p = clamp(S.deadT * 3, 0, 1);
+  cx.fillStyle = "rgba(6,7,11," + (0.5*p) + ")"; cx.fillRect(0,0,VW,VH);
+  txt("HIT", VW/2, 300, 96, C.ink, "center", 700, p, 10);
+  txt(S.t.toFixed(1) + "s survived · " + S.dodges + " dodges", VW/2, 356, 18, C.mut, "center", 700, p, 0.8);
+  txt("score " + (Math.floor(S.t) + S.dodges), VW/2, 432, 56, C.acc, "center", 700, p, -1);
+  var b = 0.55 + 0.45*Math.sin(performance.now()/380);
+  txt("press any key · try again", VW/2, 510, 14, C.ink, "center", 700, p*b, 1.4);
+}
+
+function draw(){
+  cx.setTransform(DPR*K, 0, 0, DPR*K, DPR*OX, 0);
+  cx.clearRect(-OX/K, 0, (VW*K + OX*2)/K, VH);
+  drawBg();
+
+  cx.save();
+  if(S.shake > 0.2 || S.punch > 0.0005){
+    var sx = (Math.random()-0.5) * S.shake, sy = (Math.random()-0.5) * S.shake;
+    cx.translate(VW/2, VH/2);
+    cx.scale(1 + S.punch, 1 + S.punch);
+    cx.translate(-VW/2 + sx, -VH/2 + sy);
+  }
+
+  var i;
+  for(i=0;i<S.blocks.length;i++) drawBlock(S.blocks[i]);
+  if(S.mode !== "dead") drawPlayer();
+
+  for(i=0;i<S.parts.length;i++){
+    var q = S.parts[i], a = clamp(q.life / q.max, 0, 1);
+    cx.globalAlpha = a;
+    cx.fillStyle = q.col;
+    cx.fillRect(q.x - q.r, q.y - q.r, q.r*2, q.r*2);
+    cx.globalAlpha = 1;
+  }
+  for(i=0;i<S.floats.length;i++){
+    var f = S.floats[i];
+    txt(f.s, f.x, f.y, 18, f.col, "center", 700, clamp(f.life/f.max,0,1), 0.5);
+  }
+  cx.restore();
+
+  if(S.mode === "run" || S.mode === "win" || S.mode === "dead") drawHud();
+  if(S.mode === "ready") drawReady();
+  if(S.mode === "win") drawWin();
+  if(S.mode === "dead") drawDead();
+
+  if(S.flash > 0.01){
+    cx.fillStyle = "rgba(255,255,255," + (S.flash * 0.5) + ")";
+    cx.fillRect(0, 0, VW, VH);
+  }
+  // bottom edge mark
+  txt("TWENTY · one file · zero deps", VW/2, VH - 22, 11, "rgba(255,255,255,0.22)", "center", 700, 1, 1.6);
+}
+
+/* ---------- loop ---------- */
+var last = performance.now(), acc = 0, STEP = 1/120;
+function frame(now){
+  var dt = Math.min(0.1, (now - last) / 1000);
+  last = now;
+  acc += dt;
+  var guard = 0;
+  while(acc >= STEP && guard++ < 12){ update(STEP); acc -= STEP; }
+  draw();
+  requestAnimationFrame(frame);
+}
+if(!AUTO) S.mode = "ready";
+if(!STEPMODE) requestAnimationFrame(frame);
+
+/* the capture harness calls start() once it is recording, so the video opens on
+   the title and the run begins on the first captured frame */
+window.__twenty = { S:S, reset:reset, start:function(){ reset(); },
+  stepN:function(n){ for(var s=0;s<n;s++) update(STEP); draw(); } };
+})();
+</script>
+</body>
+</html>
