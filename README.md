@@ -38,7 +38,7 @@ index.html        the game — 21,426 bytes, HTML + CSS + plain JavaScript, self
 README.md         this file
 LICENSE           MIT, rivaly07, 2026
 makefun-badge.png the make.fun badge, from https://make.fun/press/brand-badge/makefun-badge.png
-main.ts           copied verbatim from the bounty starter: copies POST.json to /output/POST.json
+main.ts           validates POST.json, copies it byte-for-byte into the output folder, prints one line of JSON
 POST.json         the post this entry points at, as one JSON object with a `url` key
 ```
 
