@@ -1,0 +1,5 @@
+# the grader writes here; the video render lives outside the repo
+/output/
+node_modules/
+*.mp4
+.DS_Store
